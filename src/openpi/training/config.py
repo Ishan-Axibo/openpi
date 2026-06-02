@@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.piperx_policy as piperx_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -271,6 +272,80 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
             repack_transforms=self.repack_transforms,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=self.action_sequence_keys,
+        )
+
+
+def _piperx_bimanual_repack_transforms(*, use_front_camera: bool) -> _transforms.Group:
+    image_map = {
+        "cam_left_wrist": "observation.images.cam_left_wrist",
+        "cam_right_wrist": "observation.images.cam_right_wrist",
+    }
+    if use_front_camera:
+        image_map = {
+            "cam_front": "observation.images.cam_front",
+            **image_map,
+        }
+    return _transforms.Group(
+        inputs=[
+            _transforms.RepackTransform(
+                {
+                    "images": image_map,
+                    "state": "observation.state",
+                    "actions": "action",
+                    "prompt": "task",
+                }
+            )
+        ]
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotPiperXBimanualDataConfig(DataConfigFactory):
+    """Data config factory for the PiperX bimanual robot."""
+
+    use_delta_joint_actions: bool = True
+    default_prompt: str | None = None
+    adapt_to_pi: bool = True
+    use_front_camera: bool = True
+
+    repack_transforms: tyro.conf.Suppress[_transforms.Group] = dataclasses.field(
+        default_factory=lambda: _piperx_bimanual_repack_transforms(use_front_camera=True)
+    )
+
+    action_sequence_keys: Sequence[str] = ("action",)
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack_transforms = (
+            _piperx_bimanual_repack_transforms(use_front_camera=False)
+            if not self.use_front_camera
+            else self.repack_transforms
+        )
+        data_transforms = _transforms.Group(
+            inputs=[
+                piperx_policy.PiperXInputs(
+                    adapt_to_pi=self.adapt_to_pi,
+                    use_front_camera=self.use_front_camera,
+                )
+            ],
+            outputs=[piperx_policy.PiperXOutputs(adapt_to_pi=self.adapt_to_pi)],
+        )
+
+        if self.use_delta_joint_actions:
+            delta_action_mask = _transforms.make_bool_mask(6, -1, 6, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transforms,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
             action_sequence_keys=self.action_sequence_keys,
@@ -906,6 +981,90 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_droid/params"),
         num_train_steps=20_000,
         batch_size=32,
+    ),
+    #
+    # Fine-tuning PiperX bimanual configs.
+    #
+    TrainConfig(
+        name="pi05_piperx_fold",
+        model=pi0_config.Pi0Config(pi05=True),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params"
+        ),
+        data=LeRobotPiperXBimanualDataConfig(
+            repo_id="Ishan-Axibo/piperx_fold",
+            base_config=DataConfig(prompt_from_task=True),
+            assets=AssetsConfig(asset_id="piperx_bimanual"),
+            default_prompt="fold towel",
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=300,
+            peak_lr=5e-5,
+            decay_steps=4700,
+            decay_lr=5e-6,
+        ),
+        num_train_steps=5000,
+        batch_size=32,
+        log_interval=100,
+        save_interval=1000,
+        keep_period=2000,
+        policy_metadata={
+            "reset_pose": [0.028, -0.010, -0.527, 1.077, 0.143, -1.675],
+        },
+    ),
+    TrainConfig(
+        name="pi05_piperx_stack",
+        model=pi0_config.Pi0Config(pi05=True),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params"
+        ),
+        data=LeRobotPiperXBimanualDataConfig(
+            repo_id="Ishan-Axibo/piperx_stack",
+            base_config=DataConfig(prompt_from_task=True),
+            assets=AssetsConfig(asset_id="piperx_bimanual"),
+            default_prompt="fold towel and stack",
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=600,
+            peak_lr=5e-5,
+            decay_steps=9400,
+            decay_lr=5e-6,
+        ),
+        num_train_steps=10_000,
+        batch_size=32,
+        log_interval=100,
+        save_interval=2000,
+        keep_period=2000,
+        policy_metadata={
+            "reset_pose": [0.028, -0.010, -0.527, 1.077, 0.143, -1.675],
+        },
+    ),
+    TrainConfig(
+        name="pi05_piperx_flatten",
+        model=pi0_config.Pi0Config(pi05=True),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params"
+        ),
+        data=LeRobotPiperXBimanualDataConfig(
+            repo_id="Ishan-Axibo/piperx_flatten",
+            base_config=DataConfig(prompt_from_task=True),
+            assets=AssetsConfig(asset_id="piperx_bimanual"),
+            default_prompt="pick towel from pile, fold and stack",
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=900,
+            peak_lr=5e-5,
+            decay_steps=14100,
+            decay_lr=5e-6,
+        ),
+        num_train_steps=15_000,
+        batch_size=32,
+        log_interval=100,
+        save_interval=2500,
+        keep_period=5000,
+        policy_metadata={
+            "reset_pose": [0.028, -0.010, -0.527, 1.077, 0.143, -1.675],
+        },
     ),
     #
     # ALOHA Sim configs. This config is used to demonstrate how to train on a simple simulated environment.
